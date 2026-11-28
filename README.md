@@ -50,7 +50,7 @@ Endpoint: `POST /api/mcp/docgen` (Keycloak bearer token).
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `docgen_generate_schema` | `name`, `request`, `tone`, `register`, `mood`, `use_cache`, `llm_tier` | Designs a document schema (nested sections, tone/register/mood in the description). Cached per user under `name`; reuses the cache when `use_cache` is true |
+| `docgen_generate_schema` | `name`, `request`, `tone`, `register`, `mood`, `use_cache`, `llm_tier` | Designs a document schema (nested sections, tone/register/mood in the description). Cached per user under `name`; reuses the cache when `use_cache` is true. On a new schema, pushes an example Markdown document (built from the schema's descriptions, no LLM call) to the chat as a code block |
 | `docgen_generate_document` | `schema_name` or `schema`, `request`, `tone`, `register`, `mood`, `llm_tier` | Generates the document matching the schema (cached by name, or inline). The agent may call the docling/bookstack MCP tools. Pushes the result to the Open WebUI chat as a markdown code block |
 | `docgen_list_schemas` | none | Lists the user's cached schemas |
 | `docgen_get_schema` | `name` | Gets one cached schema, including its full JSON Schema object |
@@ -60,8 +60,15 @@ Endpoint: `POST /api/mcp/docgen` (Keycloak bearer token).
 
 ## Open WebUI events
 
-The document is emitted to the calling chat as a markdown code block, split into chunks. Open WebUI
-must forward the chat and message ids with the MCP request (globally via
+Two kinds of content are emitted to the calling chat as a code block, split into chunks:
+
+- **Schema example** — when `docgen_generate_schema` produces a new schema, an example Markdown
+  document is built from the schema's descriptions (no LLM call) and pushed as a ` ```markdown `
+  code block.
+- **Document** — when `docgen_generate_document` finishes, the generated document is pushed as a
+  ` ```json ` code block.
+
+Open WebUI must forward the chat and message ids with the MCP request (globally via
 `ENABLE_FORWARD_USER_INFO_HEADERS=True`, or per connection with the `X-Chat-Id` / `X-Message-Id`
 headers). Without the ids or the stored API key, events are skipped and the tool still returns its
 result.

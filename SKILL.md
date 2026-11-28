@@ -42,6 +42,10 @@ Call `docgen_generate_schema`:
 - `use_cache` (default `true`) returns the cached schema for `name` if it exists, without calling
   the model. Set it to `false` to force a fresh design.
 - The result is `{ name, cached, schema }`. `cached` is `true` when it came from the cache.
+- When a **new** schema is generated (not served from the cache), an example Markdown document is
+  pushed to the Open WebUI chat as a ` ```markdown ` code block. It is built from the schema's
+  descriptions (each property becomes a heading, nested objects recurse) — no LLM call is made for
+  the example.
 
 The generated schema looks like:
 
@@ -97,6 +101,8 @@ Call `docgen_generate_document`, referencing the cached schema by name (or passi
 - The LLM tier defaults to `fast` (the local model). Override per request with `llm_tier`
   (any `models.json` tier name, e.g. `standard`, `premium`).
 - Schemas are per user: one user's cache is never visible to another.
-- Open WebUI must forward the chat and message ids with the MCP request for the document to be
-  pushed to the chat. Without them (or without the stored key), events are skipped and the tool
-  still returns its result.
+- Two things are pushed to the chat as code blocks: the schema example (a ` ```markdown ` document
+  built from the schema's descriptions, no LLM call) on a new schema, and the generated document
+  (a ` ```json ` block) on document generation.
+- Open WebUI must forward the chat and message ids with the MCP request for these to be pushed.
+  Without them (or without the stored key), events are skipped and the tool still returns its result.

@@ -84,6 +84,44 @@ async function emitDocument(ctx: McpContext, title: string, doc: Record<string, 
   await ui.status(`Document "${title}" generated`, true);
 }
 
+/**
+ * Builds an example Markdown document from a schema's descriptions (no LLM call).
+ * Each property becomes a heading and its description is the content; nested objects
+ * (sections) recurse one heading level deeper.
+ */
+function buildExampleMarkdown(name: string, schema: Record<string, unknown>, depth = 1): string {
+  const lines: string[] = [];
+  lines.push("#".repeat(Math.min(depth, 6)) + " " + name);
+  lines.push("");
+  if (typeof schema.description === "string" && schema.description) {
+    lines.push(schema.description);
+    lines.push("");
+  }
+  const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+  for (const [key, value] of Object.entries(props)) {
+    if (!value || typeof value !== "object") continue;
+    if (value.type === "object") {
+      lines.push(buildExampleMarkdown(key, value, depth + 1));
+      lines.push("");
+    } else {
+      lines.push(`**${key}** — ${typeof value.description === "string" ? value.description : ""}`);
+      lines.push("");
+    }
+  }
+  return lines.join("\n").trimEnd();
+}
+
+/** Pushes an example Markdown document (from the schema's descriptions) to the chat, in chunks. */
+async function emitExample(ctx: McpContext, name: string, schema: Record<string, unknown>): Promise<void> {
+  const ui = openWebUIEvents(ctx);
+  if (!ui.available) return;
+  const body = "```markdown\n" + buildExampleMarkdown(name, schema) + "\n```";
+  for (const piece of chunk(body, CHUNK_CHARS)) {
+    await ui.append(piece);
+  }
+  await ui.status(`Example document for "${name}" generated`, true);
+}
+
 // ---- schema generation --------------------------------------------------------------------------------
 
 const generateSchemaTool: McpTool = {
@@ -92,7 +130,9 @@ const generateSchemaTool: McpTool = {
     "Design a document schema: a JSON Schema object whose properties are the document's sections or " +
     "fields. Nested objects express the section hierarchy; the top-level description carries the tone, " +
     "register and mood. The result is cached for the user under `name`; when use_cache is true and a " +
-    "cached schema with that name exists, it is returned without calling the model.",
+    "cached schema with that name exists, it is returned without calling the model. When a new schema " +
+    "is generated, an example Markdown document (built from the schema's descriptions, no LLM call) is " +
+    "pushed to the Open WebUI chat as a code block.",
   inputSchema: {
     type: "object",
     properties: {
@@ -133,6 +173,8 @@ const generateSchemaTool: McpTool = {
 
     const schema = await generateSchema({ request, style, tier });
     putCachedSchema(sub, name, typeof schema.description === "string" ? schema.description : "", schema);
+    // Emit an example Markdown document (built from the schema's descriptions, no LLM call).
+    await emitExample(ctx, name, schema);
     return JSON.stringify({ name, cached: false, schema }, null, 2);
   },
 };
