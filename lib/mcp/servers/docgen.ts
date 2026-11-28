@@ -5,6 +5,7 @@ import { openWebUIEvents, OPEN_WEBUI_KEY_SECRET, OPEN_WEBUI_SERVICE } from "../.
 import { downloadOwuiFile, downloadTerminalFile, imageMime, toDataUrl, uploadOwuiFile } from "../../openwebui/files";
 import { generateDocument, generateSchema, type ImagePlaceholder, type StyleOptions } from "../../agent/generate";
 import { deleteCachedSchema, getCachedSchema, listCachedSchemas, putCachedSchema } from "../../schema/cache";
+import { schemaToJsonString, zodSchemaFromJson } from "../../schema/zod";
 import { getSecretMeta, setSecret } from "../../secrets/store";
 
 /**
@@ -239,12 +240,11 @@ async function emitDocumentReady(
 const generateSchemaTool: McpTool = {
   name: "docgen_generate_schema",
   description:
-    "Design a document schema: a JSON Schema object whose properties are the document's sections or " +
-    "fields. Nested objects express the section hierarchy; the top-level description carries the tone, " +
-    "register and mood. The result is cached for the user under `name`; when use_cache is true and a " +
-    "cached schema with that name exists, it is returned without calling the model. When a new schema " +
-    "is generated, an example Markdown document (built from the schema's descriptions, no LLM call) is " +
-    "pushed to the Open WebUI chat as a code block.",
+    "Design a document schema: a JSON Schema whose properties are the document's sections or fields. " +
+    "The schema is returned as a JSON string, in the form zod's toJSONSchema(schema) produces. Nested " +
+    "objects express the section hierarchy; the top-level description carries the tone, register and mood. " +
+    "The result is cached for the user under `name`; when use_cache is true and a cached schema with that " +
+    "name exists, it is returned without calling the model. A status banner is sent to the Open WebUI chat.",
   inputSchema: {
     type: "object",
     properties: {
@@ -283,8 +283,10 @@ const generateSchemaTool: McpTool = {
       }
     }
 
-    const schema = await generateSchema({ request, style, tier });
-    putCachedSchema(sub, name, typeof schema.description === "string" ? schema.description : "", schema);
+    // The model's JSON Schema becomes a Zod schema; its JSON string is what gets cached and returned.
+    const jsonSchema = await generateSchema({ request, style, tier });
+    const schema = schemaToJsonString(jsonSchema);
+    putCachedSchema(sub, name, typeof jsonSchema.description === "string" ? jsonSchema.description : "", schema);
     // Emit an example Markdown document (built from the schema's descriptions, no LLM call).
     await emitExample(ctx, name);
     return JSON.stringify({ name, cached: false, schema }, null, 2);
@@ -348,18 +350,15 @@ const generateDocumentTool: McpTool = {
     const style = parseStyle(args);
     const tier = parseTier(args);
 
-    let schema: Record<string, unknown>;
+    // The schema JSON string: cached, or inline (a JSON string or object). It is rebuilt into a Zod schema below.
+    let schemaText: string;
     let title: string;
     if (args.schema !== undefined) {
       title = "document";
       if (typeof args.schema === "string") {
-        try {
-          schema = JSON.parse(args.schema) as Record<string, unknown>;
-        } catch {
-          throw new Error('"schema" must be a valid JSON object');
-        }
+        schemaText = args.schema;
       } else if (args.schema && typeof args.schema === "object") {
-        schema = args.schema as Record<string, unknown>;
+        schemaText = JSON.stringify(args.schema);
       } else {
         throw new Error('"schema" must be a JSON object');
       }
@@ -369,21 +368,39 @@ const generateDocumentTool: McpTool = {
       if (!cached) {
         throw new Error(`No cached schema named "${args.schema_name}". Generate it first (docgen_generate_schema).`);
       }
-      schema = cached.schema;
+      schemaText = cached.schema;
     } else {
       throw new Error('Provide "schema" (inline) or "schema_name" (cached)');
     }
+
+    let jsonSchema: Record<string, unknown>;
+    try {
+      jsonSchema = JSON.parse(schemaText) as Record<string, unknown>;
+    } catch {
+      throw new Error('"schema" must be a valid JSON object');
+    }
+    // Rebuild the Zod schema from the JSON string. An inline schema is canonicalised the same way.
+    const zodSchema = zodSchemaFromJson(jsonSchema);
+    const canonicalText = args.schema !== undefined ? schemaToJsonString(jsonSchema) : schemaText;
 
     // Download the supplied images and turn them into base64 data URLs (mapped to the schema's
     // `images` keys). This happens before generation so the model can reference them by key.
     const imageInputs = parseImageInputs(args);
     const callerId = ctx.headers.get("x-openwebui-user-id") ?? undefined;
-    const { placeholders, dataUrls } = await resolveImages(sub, callerId, imageInputs, schema);
+    const { placeholders, dataUrls } = await resolveImages(sub, callerId, imageInputs, jsonSchema);
 
     const ui = openWebUIEvents(ctx);
     await ui.status("Generating document...");
     try {
-      const doc = await generateDocument({ schema, request, style, images: placeholders, ctx, tier });
+      const doc = await generateDocument({
+        zodSchema,
+        schemaJson: canonicalText,
+        request,
+        style,
+        images: placeholders,
+        ctx,
+        tier,
+      });
       const markdown = renderMarkdown(doc, dataUrls);
       const filename = `${title}.md`;
       const uploaded = await uploadMarkdown(sub, filename, markdown);

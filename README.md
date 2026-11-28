@@ -46,7 +46,7 @@ back to the model.
 Generated schemas are cached per user in a single local SQLite database (`/app/data/schemas.sqlite`,
 the `docgen_data` volume). All users share the one file; the `owner` column (the Keycloak `sub`) is
 part of the primary key and every query filters on it, so one user's schemas are never visible to
-another. A schema is a JSON Schema object; nested objects express the section hierarchy, and the
+another. A schema is stored as a JSON string: the Zod schema serialized with `z.toJSONSchema`. Nested objects express the section hierarchy, and the
 top-level description carries the tone, register and mood.
 
 ## MCP tools
@@ -55,8 +55,8 @@ Endpoint: `POST /api/mcp/docgen` (Keycloak bearer token).
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `docgen_generate_schema` | `name`, `request`, `tone`, `register`, `mood`, `use_cache`, `llm_tier` | Designs a document schema (nested sections, tone/register/mood in the description, optional `images` placeholders). Cached per user under `name`; reuses the cache when `use_cache` is true. On a new schema, sends a status banner to the chat (no document content) |
-| `docgen_generate_document` | `schema_name` or `schema`, `request`, `tone`, `register`, `mood`, `open_webui_file_ids`, `terminal_files` (`path` + `name`), `llm_tier` | Generates the document matching the schema (cached by name, or inline). The agent may call the docling/bookstack MCP tools. Images are downloaded, embedded as base64 data URLs, and the Markdown is uploaded to Open WebUI as a file. Returns `file_id`, `filename`, and `images` (keys), not the content |
+| `docgen_generate_schema` | `name`, `request`, `tone`, `register`, `mood`, `use_cache`, `llm_tier` | Designs a document schema (the model's JSON Schema is converted with `z.fromJSONSchema` and cached as the Zod schema's JSON string, `z.toJSONSchema`; nested sections, tone/register/mood in the description, optional `images` placeholders). Cached per user under `name`; reuses the cache when `use_cache` is true. Returns the schema as a JSON string. On a new schema, sends a status banner to the chat (no document content) |
+| `docgen_generate_document` | `schema_name` or `schema`, `request`, `tone`, `register`, `mood`, `open_webui_file_ids`, `terminal_files` (`path` + `name`), `llm_tier` | Generates the document matching the schema (cached by name, or inline). The JSON string is rebuilt into a Zod schema with `z.fromJSONSchema` and used as the structured-output format. The agent may call the docling/bookstack MCP tools. Images are downloaded, embedded as base64 data URLs, and the Markdown is uploaded to Open WebUI as a file. Returns `file_id`, `filename`, and `images` (keys), not the content |
 | `docgen_list_schemas` | none | Lists the user's cached schemas |
 | `docgen_get_schema` | `name` | Gets one cached schema, including its full JSON Schema object |
 | `docgen_delete_schema` | `name` | Deletes one cached schema |

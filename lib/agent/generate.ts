@@ -1,4 +1,5 @@
 import { createAgent, providerStrategy } from "langchain";
+import type * as z from "zod";
 import type { McpContext } from "../mcp/server";
 import { buildModel } from "./model";
 import { loadMcpTools } from "./mcp-tools";
@@ -153,9 +154,13 @@ function documentUserMessage(request: string, style: StyleOptions, images: Image
   return message;
 }
 
-/** Generates a structured document matching the given schema. The agent may call the MCP tools. */
+/**
+ * Generates a structured document matching the given Zod schema (rebuilt from the cached JSON string).
+ * The agent may call the MCP tools.
+ */
 export async function generateDocument(opts: {
-  schema: Record<string, unknown>;
+  zodSchema: z.ZodType;
+  schemaJson: string;
   request: string;
   style: StyleOptions;
   images?: ImagePlaceholder[];
@@ -168,13 +173,13 @@ export async function generateDocument(opts: {
   const agent = createAgent({
     model,
     tools,
-    responseFormat: providerStrategy(opts.schema as JsonSchemaFormat),
+    responseFormat: providerStrategy(opts.zodSchema),
   });
 
   const result = await agent.invoke({
     messages: [
       { role: "system", content: DOCUMENT_SYSTEM_PROMPT },
-      { role: "ai", content: JSON.stringify(opts.schema, null, 2) },
+      { role: "ai", content: opts.schemaJson },
       { role: "user", content: documentUserMessage(opts.request, opts.style, opts.images ?? []) },
     ],
   });

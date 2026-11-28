@@ -51,7 +51,8 @@ function ownerOf(sub: string): string {
 export type CachedSchema = {
   name: string;
   description: string;
-  schema: Record<string, unknown>;
+  /** The schema's JSON string (the Zod schema serialized with z.toJSONSchema). */
+  schema: string;
   createdAt: string;
   updatedAt: string;
 };
@@ -62,7 +63,7 @@ function rowToCached(row: Row): CachedSchema {
   return {
     name: row.name,
     description: row.description,
-    schema: JSON.parse(row.schema) as Record<string, unknown>,
+    schema: row.schema,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -85,7 +86,7 @@ export function listCachedSchemas(sub: string): CachedSchema[] {
 }
 
 /** Stores (or replaces) one of the user's cached schemas. */
-export function putCachedSchema(sub: string, name: string, description: string, schema: Record<string, unknown>): void {
+export function putCachedSchema(sub: string, name: string, description: string, schema: string): void {
   const owner = ownerOf(sub);
   sharedDb()
     .prepare(
@@ -96,7 +97,7 @@ export function putCachedSchema(sub: string, name: string, description: string, 
          schema = excluded.schema,
          updated_at = excluded.updated_at`,
     )
-    .run(owner, name, description, JSON.stringify(schema));
+    .run(owner, name, description, schema);
 }
 
 /** Deletes one of the user's cached schemas. Returns true if a row was removed. */
