@@ -161,13 +161,14 @@ function joinPath(dir: string, name: string): string {
  * `![alt](image:<key>)` becomes `![alt](data:...)`, and a bare `image:<key>` becomes the data URL.
  * An unknown key is left as written.
  */
-function embedImages(text: string, dataUrls: Map<string, string>): string {
+export function embedImages(text: string, dataUrls: Map<string, string>): string {
   return text
     .replace(/\(image:([A-Za-z0-9._-]+)\)/g, (match, key: string) => {
       const dataUrl = dataUrls.get(key);
       return dataUrl ? `(${dataUrl})` : match;
     })
-    .replace(/image:([A-Za-z0-9._-]+)/g, (match, key: string) => {
+    // A key may contain dots, but a trailing dot ends the sentence, not the key ("image:logo.").
+    .replace(/image:([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)/g, (match, key: string) => {
       const dataUrl = dataUrls.get(key);
       return dataUrl ?? match;
     });
@@ -178,7 +179,7 @@ function embedImages(text: string, dataUrls: Map<string, string>): string {
  * `**key**: value` lines. `image:<key>` placeholders in the text are replaced with the embedded
  * data URLs.
  */
-function renderMarkdown(value: unknown, dataUrls: Map<string, string>, depth = 1): string {
+export function renderMarkdown(value: unknown, dataUrls: Map<string, string>, depth = 1): string {
   if (typeof value === "string") return embedImages(value, dataUrls);
   if (Array.isArray(value)) {
     return value.map((item) => renderMarkdown(item, dataUrls, depth)).join("\n");
