@@ -29,12 +29,21 @@ export type McpContext = {
 /** A plain string becomes one text block. Use the object form for structuredContent. */
 export type ToolResult = string | { text: string; structuredContent?: unknown; isError?: boolean };
 
+/** A JSON-Schema property descriptor (enough for the MCP tools in this service). */
+export type ToolProperty = {
+  type: string;
+  description?: string;
+  items?: { type: string } | { type: string; properties?: Record<string, ToolProperty>; required?: string[] };
+  properties?: Record<string, ToolProperty>;
+  required?: string[];
+};
+
 export type McpTool = {
   name: string;
   description: string;
   inputSchema: {
     type: "object";
-    properties: Record<string, { type: string; description?: string; items?: { type: string } }>;
+    properties: Record<string, ToolProperty>;
     required?: string[];
     additionalProperties: false;
   };

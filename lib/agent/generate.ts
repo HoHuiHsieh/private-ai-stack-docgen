@@ -29,6 +29,10 @@ const SCHEMA_SYSTEM_PROMPT =
   "Use nested objects for the section hierarchy: each section is a property whose value is itself a " +
   "JSON Schema object. Every property needs a clear description. Put the document's tone, register and " +
   "mood in the top-level description. List the fields that must always be present in 'required'. " +
+  "If the document should contain images (photos, logos, diagrams, screenshots), add a top-level " +
+  "'images' property: an array of objects, each with a 'key' (a short unique id, e.g. 'logo') and a " +
+  "'description' (what the image shows and where it belongs in the document). The actual image files " +
+  "are supplied separately by file id; the schema only names the placeholders. " +
   "Return only the JSON Schema object.";
 
 const DOCUMENT_SYSTEM_PROMPT =
@@ -36,8 +40,14 @@ const DOCUMENT_SYSTEM_PROMPT =
   "structure, including its sections (nested objects) and the tone, register and mood to use. " +
   "Produce the document content that exactly matches the schema: every required field present, " +
   "each section filled with appropriate, well-written content. If the request refers to material you " +
-  "do not have, use the available tools to retrieve it before writing. Return only the structured " +
-  "document, with no commentary outside the schema fields.";
+  "do not have, use the available tools to retrieve it before writing. " +
+  "When the schema has an 'images' list, place each image in the document at the spot its " +
+  "description indicates, using the Markdown placeholder ![<key>](image:<key>) where <key> is the " +
+  "image's key. Do not invent image URLs; only use the image:<key> placeholders. " +
+  "Return only the structured document, with no commentary outside the schema fields.";
+
+/** An image placeholder: a key the model references and a description of the image. */
+export type ImagePlaceholder = { key: string; description?: string };
 
 /** A JSON Schema object (the shape providerStrategy accepts). */
 type JsonSchemaFormat = {
@@ -70,6 +80,20 @@ const SCHEMA_META: JsonSchemaFormat = {
       type: "array",
       items: { type: "string" },
       description: "Field names that must be present.",
+    },
+    images: {
+      type: "array",
+      description:
+        "Optional. Image placeholders for the document. Each item is an object with 'key' (a short " +
+        "unique id) and 'description' (what the image shows and where it belongs).",
+      items: {
+        type: "object",
+        properties: {
+          key: { type: "string", description: "Short unique id for the image, e.g. 'logo'." },
+          description: { type: "string", description: "What the image shows and where it belongs." },
+        },
+        required: ["key", "description"],
+      },
     },
   },
   required: ["type", "description", "properties"],
@@ -116,11 +140,25 @@ export async function generateSchema(opts: {
   return response as Record<string, unknown>;
 }
 
+/** Builds the user message for document generation, including the image placeholders. */
+function documentUserMessage(request: string, style: StyleOptions, images: ImagePlaceholder[]): string {
+  let message = `${request}${styleClause(style)}`;
+  if (images.length > 0) {
+    const list = images
+      .map((img) => `- ${img.key}: ${img.description ?? ""}`.trim())
+      .join("\n");
+    message +=
+      `\n\nImages available (reference them with the placeholder ![<key>](image:<key>)):\n${list}`;
+  }
+  return message;
+}
+
 /** Generates a structured document matching the given schema. The agent may call the MCP tools. */
 export async function generateDocument(opts: {
   schema: Record<string, unknown>;
   request: string;
   style: StyleOptions;
+  images?: ImagePlaceholder[];
   ctx: McpContext;
   tier?: string;
 }): Promise<Record<string, unknown>> {
@@ -137,7 +175,7 @@ export async function generateDocument(opts: {
     messages: [
       { role: "system", content: DOCUMENT_SYSTEM_PROMPT },
       { role: "ai", content: JSON.stringify(opts.schema, null, 2) },
-      { role: "user", content: `${opts.request}${styleClause(opts.style)}` },
+      { role: "user", content: documentUserMessage(opts.request, opts.style, opts.images ?? []) },
     ],
   });
 

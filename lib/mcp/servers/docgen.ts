@@ -2,7 +2,8 @@ import type { McpContext, McpServerDef, McpTool } from "../server";
 import { ownerOf } from "../owner";
 import { elicitForm } from "../ui";
 import { openWebUIEvents, OPEN_WEBUI_KEY_SECRET, OPEN_WEBUI_SERVICE } from "../../openwebui/events";
-import { generateDocument, generateSchema, type StyleOptions } from "../../agent/generate";
+import { downloadOwuiFile, downloadTerminalFile, imageMime, toDataUrl, uploadOwuiFile } from "../../openwebui/files";
+import { generateDocument, generateSchema, type ImagePlaceholder, type StyleOptions } from "../../agent/generate";
 import { deleteCachedSchema, getCachedSchema, listCachedSchemas, putCachedSchema } from "../../schema/cache";
 import { getSecretMeta, setSecret } from "../../secrets/store";
 
@@ -14,8 +15,8 @@ import { getSecretMeta, setSecret } from "../../secrets/store";
  *     SQLite; a cached schema is reused when use_cache is set.
  *   - docgen_generate_document: generate the document content matching a schema (from the cache
  *     by name, or inline). The agent may call the docling/bookstack MCP tools to retrieve content.
- *     On completion the document is pushed to the Open WebUI chat as chunked markdown code-block
- *     events.
+ *     On completion the Markdown is uploaded to Open WebUI as a file, and the chat gets a files event
+ *     with the file id and name (no document content in the chat or the tool response).
  *   - docgen_list_schemas / docgen_get_schema / docgen_delete_schema: manage the per-user cache.
  *   - docgen_set_open_webui_key / docgen_check_open_webui_key: manage the Open WebUI API key
  *     (stored encrypted in the shared secrets table; never shown back to the model).
@@ -24,7 +25,6 @@ import { getSecretMeta, setSecret } from "../../secrets/store";
 const NAME = /^[A-Za-z0-9._-]{1,120}$/;
 const MAX_REQUEST_CHARS = 20000;
 const MAX_SCHEMA_CHARS = 20000;
-const CHUNK_CHARS = 2000;
 
 function parseStyle(args: Record<string, unknown>): StyleOptions {
   const style: StyleOptions = {};
@@ -58,68 +58,180 @@ function parseTier(args: Record<string, unknown>): string | undefined {
   return tier;
 }
 
-/** Splits text into chunks of at most size characters, breaking on newlines where possible. */
-function chunk(text: string, size: number): string[] {
-  if (text.length <= size) return [text];
-  const out: string[] = [];
-  let rest = text;
-  while (rest.length > size) {
-    let cut = rest.lastIndexOf("\n", size);
-    if (cut < size / 2) cut = size;
-    out.push(rest.slice(0, cut));
-    rest = rest.slice(cut);
-  }
-  if (rest) out.push(rest);
-  return out;
-}
-
-/** Pushes a document to the Open WebUI chat as a markdown code block, in chunks. */
-async function emitDocument(ctx: McpContext, title: string, doc: Record<string, unknown>): Promise<void> {
+/**
+ * Status banner for a new schema. The example document itself is not sent to the chat: it is a
+ * full document body, and document content only goes to Open WebUI as an uploaded file.
+ */
+async function emitExample(ctx: McpContext, name: string): Promise<void> {
   const ui = openWebUIEvents(ctx);
   if (!ui.available) return;
-  const body = "```json\n" + JSON.stringify(doc, null, 2) + "\n```";
-  for (const piece of chunk(body, CHUNK_CHARS)) {
-    await ui.append(piece);
+  await ui.status(`Schema "${name}" generated`, true);
+}
+
+// ---- images -----------------------------------------------------------------------------------------
+
+/** An image the user supplied: an Open WebUI file id, or a file on the Open Terminal (directory + name). */
+type ImageInput =
+  | { kind: "owui"; fileId: string }
+  | { kind: "terminal"; dir: string; name: string };
+
+/** Parses the image inputs from the tool arguments. */
+function parseImageInputs(args: Record<string, unknown>): ImageInput[] {
+  const inputs: ImageInput[] = [];
+  const owuiIds = args.open_webui_file_ids;
+  if (owuiIds !== undefined) {
+    if (!Array.isArray(owuiIds)) throw new Error('"open_webui_file_ids" must be an array of file ids');
+    for (const id of owuiIds) {
+      if (typeof id !== "string" || id.trim() === "") {
+        throw new Error('"open_webui_file_ids" entries must be non-empty strings');
+      }
+      inputs.push({ kind: "owui", fileId: id.trim() });
+    }
   }
-  await ui.status(`Document "${title}" generated`, true);
+  const terminalFiles = args.terminal_files;
+  if (terminalFiles !== undefined) {
+    if (!Array.isArray(terminalFiles)) throw new Error('"terminal_files" must be an array');
+    for (const f of terminalFiles) {
+      if (!f || typeof f !== "object") throw new Error('"terminal_files" entries must be objects');
+      const rec = f as Record<string, unknown>;
+      if (typeof rec.path !== "string" || rec.path.trim() === "") {
+        throw new Error('"terminal_files[].path" (the directory on the Open Terminal) is required');
+      }
+      if (typeof rec.name !== "string" || rec.name.trim() === "") {
+        throw new Error('"terminal_files[].name" (the file name) is required');
+      }
+      const name = rec.name.trim();
+      if (name.includes("/") || name.includes("\\") || name === "." || name === ".." || /[\r\n\0]/.test(name)) {
+        throw new Error('"terminal_files[].name" must be a plain file name, without a directory');
+      }
+      inputs.push({ kind: "terminal", dir: rec.path.trim().replace(/\/+$/, "") || "/", name });
+    }
+  }
+  return inputs;
 }
 
 /**
- * Builds an example Markdown document from a schema's descriptions (no LLM call).
- * Each property becomes a heading and its description is the content; nested objects
- * (sections) recurse one heading level deeper.
+ * Downloads each supplied image and converts it to a base64 data URL. The i-th file is mapped to
+ * the i-th key in the schema's `images` array (or `image-<n>` when the schema has no such key).
+ * Returns the placeholders to give the model (key + description) and the key -> dataUrl map used
+ * to embed the images into the final Markdown.
  */
-function buildExampleMarkdown(name: string, schema: Record<string, unknown>, depth = 1): string {
-  const lines: string[] = [];
-  lines.push("#".repeat(Math.min(depth, 6)) + " " + name);
-  lines.push("");
-  if (typeof schema.description === "string" && schema.description) {
-    lines.push(schema.description);
-    lines.push("");
-  }
-  const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
-  for (const [key, value] of Object.entries(props)) {
-    if (!value || typeof value !== "object") continue;
-    if (value.type === "object") {
-      lines.push(buildExampleMarkdown(key, value, depth + 1));
-      lines.push("");
-    } else {
-      lines.push(`**${key}** — ${typeof value.description === "string" ? value.description : ""}`);
-      lines.push("");
+async function resolveImages(
+  sub: string,
+  userId: string | undefined,
+  inputs: ImageInput[],
+  schema: Record<string, unknown>,
+): Promise<{ placeholders: ImagePlaceholder[]; dataUrls: Map<string, string> }> {
+  const schemaImages = (Array.isArray(schema.images) ? schema.images : []) as {
+    key?: unknown;
+    description?: unknown;
+  }[];
+  const placeholders: ImagePlaceholder[] = [];
+  const dataUrls = new Map<string, string>();
+  for (let i = 0; i < inputs.length; i++) {
+    const input = inputs[i];
+    const img = schemaImages[i];
+    const rawKey = img?.key;
+    const key = typeof rawKey === "string" && rawKey ? rawKey : `image-${i + 1}`;
+    const rawDescription = img?.description;
+    const description = typeof rawDescription === "string" ? rawDescription : "";
+    const file =
+      input.kind === "owui"
+        ? await downloadOwuiFile(sub, input.fileId)
+        : await downloadTerminalFile(joinPath(input.dir, input.name), userId);
+    const mime = imageMime(file.filename, file.contentType);
+    if (!mime) {
+      const ref = input.kind === "owui" ? `Open WebUI file ${input.fileId}` : `Open Terminal file ${input.name}`;
+      throw new Error(`${ref} is not a recognized image (png, jpg, webp, gif, svg, ...)`);
     }
+    placeholders.push({ key, description });
+    dataUrls.set(key, toDataUrl(file.bytes, mime));
   }
-  return lines.join("\n").trimEnd();
+  return { placeholders, dataUrls };
 }
 
-/** Pushes an example Markdown document (from the schema's descriptions) to the chat, in chunks. */
-async function emitExample(ctx: McpContext, name: string, schema: Record<string, unknown>): Promise<void> {
+/** Directory + file name -> one absolute-looking path, without a doubled slash. */
+function joinPath(dir: string, name: string): string {
+  return dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+}
+
+/**
+ * Replaces the model's image placeholders with the embedded data URLs. Both forms are handled:
+ * `![alt](image:<key>)` becomes `![alt](data:...)`, and a bare `image:<key>` becomes the data URL.
+ * An unknown key is left as written.
+ */
+function embedImages(text: string, dataUrls: Map<string, string>): string {
+  return text
+    .replace(/\(image:([A-Za-z0-9._-]+)\)/g, (match, key: string) => {
+      const dataUrl = dataUrls.get(key);
+      return dataUrl ? `(${dataUrl})` : match;
+    })
+    .replace(/image:([A-Za-z0-9._-]+)/g, (match, key: string) => {
+      const dataUrl = dataUrls.get(key);
+      return dataUrl ?? match;
+    });
+}
+
+/**
+ * Renders a structured document as Markdown. Nested objects become headings; scalar values become
+ * `**key**: value` lines. `image:<key>` placeholders in the text are replaced with the embedded
+ * data URLs.
+ */
+function renderMarkdown(value: unknown, dataUrls: Map<string, string>, depth = 1): string {
+  if (typeof value === "string") return embedImages(value, dataUrls);
+  if (Array.isArray(value)) {
+    return value.map((item) => renderMarkdown(item, dataUrls, depth)).join("\n");
+  }
+  if (value && typeof value === "object") {
+    const lines: string[] = [];
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        lines.push("#".repeat(Math.min(depth, 6)) + " " + key);
+        lines.push(renderMarkdown(val, dataUrls, depth + 1));
+      } else {
+        lines.push(`**${key}**: ${renderMarkdown(val, dataUrls, depth)}`);
+      }
+    }
+    return lines.join("\n");
+  }
+  return value === undefined || value === null ? "" : String(value);
+}
+
+/**
+ * Uploads the rendered Markdown to Open WebUI and returns its file id and filename. Returns null
+ * when the Open WebUI API key is not stored (the caller then omits the file reference).
+ */
+async function uploadMarkdown(
+  sub: string,
+  filename: string,
+  markdown: string,
+): Promise<{ id: string; filename: string } | null> {
+  try {
+    return await uploadOwuiFile(sub, filename, new TextEncoder().encode(markdown), "text/markdown");
+  } catch (err) {
+    console.warn("docgen: markdown upload failed:", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+/**
+ * Tells the chat the document is ready: a status banner, plus a `files` event that attaches the
+ * uploaded Markdown file (id and name only). The document content is never sent to the chat.
+ */
+async function emitDocumentReady(
+  ctx: McpContext,
+  title: string,
+  uploaded: { id: string; filename: string } | null,
+): Promise<void> {
   const ui = openWebUIEvents(ctx);
   if (!ui.available) return;
-  const body = "```markdown\n" + buildExampleMarkdown(name, schema) + "\n```";
-  for (const piece of chunk(body, CHUNK_CHARS)) {
-    await ui.append(piece);
+  if (uploaded) {
+    await ui.send({
+      type: "files",
+      data: { files: [{ type: "file", id: uploaded.id, name: uploaded.filename }] },
+    });
   }
-  await ui.status(`Example document for "${name}" generated`, true);
+  await ui.status(`Document "${title}" generated${uploaded ? ` (${uploaded.filename})` : ""}`, true);
 }
 
 // ---- schema generation --------------------------------------------------------------------------------
@@ -174,7 +286,7 @@ const generateSchemaTool: McpTool = {
     const schema = await generateSchema({ request, style, tier });
     putCachedSchema(sub, name, typeof schema.description === "string" ? schema.description : "", schema);
     // Emit an example Markdown document (built from the schema's descriptions, no LLM call).
-    await emitExample(ctx, name, schema);
+    await emitExample(ctx, name);
     return JSON.stringify({ name, cached: false, schema }, null, 2);
   },
 };
@@ -186,8 +298,10 @@ const generateDocumentTool: McpTool = {
   description:
     "Generate a structured document matching a schema. Provide the schema inline (`schema`, a JSON " +
     "string or object) or reference a cached one by `schema_name`. The agent may call the docling and " +
-    "bookstack MCP tools to retrieve additional content. On completion the document is pushed to the " +
-    "Open WebUI chat as a markdown code block.",
+    "bookstack MCP tools to retrieve additional content. Images can be supplied by Open WebUI file id " +
+    "(`open_webui_file_ids`) or from the Open Terminal (`terminal_files`, directory + file name); they are " +
+    "downloaded, embedded into the document as base64 data URLs, and the finished Markdown is uploaded to " +
+    "Open WebUI as a file. The tool returns the uploaded file id (not the document content).",
   inputSchema: {
     type: "object",
     properties: {
@@ -203,6 +317,26 @@ const generateDocumentTool: McpTool = {
       tone: { type: "string", description: "Desired tone, e.g. 'professional'" },
       register: { type: "string", description: "Desired register, e.g. 'formal'" },
       mood: { type: "string", description: "Desired mood, e.g. 'warm'" },
+      open_webui_file_ids: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Open WebUI file ids of images to embed, in the order of the schema's `images` array.",
+      },
+      terminal_files: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Directory on the Open Terminal that holds the image" },
+            name: { type: "string", description: "File name of the image in that directory" },
+          },
+          required: ["path", "name"],
+        },
+        description:
+          "Images to embed from the Open Terminal (directory `path` + file `name`), in the order of the " +
+          "schema's `images` array.",
+      },
       llm_tier: { type: "string", description: "models.json LLM tier to use (default 'fast')" },
     },
     required: ["request"],
@@ -240,12 +374,31 @@ const generateDocumentTool: McpTool = {
       throw new Error('Provide "schema" (inline) or "schema_name" (cached)');
     }
 
+    // Download the supplied images and turn them into base64 data URLs (mapped to the schema's
+    // `images` keys). This happens before generation so the model can reference them by key.
+    const imageInputs = parseImageInputs(args);
+    const callerId = ctx.headers.get("x-openwebui-user-id") ?? undefined;
+    const { placeholders, dataUrls } = await resolveImages(sub, callerId, imageInputs, schema);
+
     const ui = openWebUIEvents(ctx);
     await ui.status("Generating document...");
     try {
-      const doc = await generateDocument({ schema, request, style, ctx, tier });
-      await emitDocument(ctx, title, doc);
-      return JSON.stringify({ title, document: doc }, null, 2);
+      const doc = await generateDocument({ schema, request, style, images: placeholders, ctx, tier });
+      const markdown = renderMarkdown(doc, dataUrls);
+      const filename = `${title}.md`;
+      const uploaded = await uploadMarkdown(sub, filename, markdown);
+      await emitDocumentReady(ctx, title, uploaded);
+      return JSON.stringify(
+        {
+          title,
+          file_id: uploaded?.id ?? null,
+          filename: uploaded?.filename ?? null,
+          markdown_chars: markdown.length,
+          images: placeholders.map((p) => p.key),
+        },
+        null,
+        2,
+      );
     } catch (err) {
       await ui.status("Document generation failed", true);
       throw err;
