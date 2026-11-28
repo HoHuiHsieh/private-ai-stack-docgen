@@ -200,6 +200,28 @@ export function renderMarkdown(value: unknown, dataUrls: Map<string, string>, de
 }
 
 /**
+ * Makes sure every supplied image reaches the document. A picture the model did not place (or placed
+ * under a form the embedding does not recognize) is appended in an "Images" section, so no image is
+ * silently dropped.
+ */
+export function appendMissingImages(
+  markdown: string,
+  dataUrls: Map<string, string>,
+  placeholders: ImagePlaceholder[],
+): string {
+  const missing = placeholders.filter((p) => {
+    const url = dataUrls.get(p.key);
+    return url !== undefined && !markdown.includes(url);
+  });
+  if (missing.length === 0) return markdown;
+  const lines = ["", "## Images", ""];
+  for (const p of missing) {
+    lines.push(`![${p.description || p.key}](${dataUrls.get(p.key)})`, "");
+  }
+  return markdown.trimEnd() + "\n" + lines.join("\n").trimEnd() + "\n";
+}
+
+/**
  * Uploads the rendered Markdown to Open WebUI and returns its file id and filename. Returns null
  * when the Open WebUI API key is not stored (the caller then omits the file reference).
  */
@@ -402,7 +424,7 @@ const generateDocumentTool: McpTool = {
         ctx,
         tier,
       });
-      const markdown = renderMarkdown(doc, dataUrls);
+      const markdown = appendMissingImages(renderMarkdown(doc, dataUrls), dataUrls, placeholders);
       const filename = `${title}.md`;
       const uploaded = await uploadMarkdown(sub, filename, markdown);
       await emitDocumentReady(ctx, title, uploaded);
