@@ -38,9 +38,11 @@ back to the model.
 
 ## Schema cache
 
-Generated schemas are cached per user in a local SQLite database (`/app/data`, the `docgen_data`
-volume), one file per user. A schema is a JSON Schema object; nested objects express the section
-hierarchy, and the top-level description carries the tone, register and mood.
+Generated schemas are cached per user in a single local SQLite database (`/app/data/schemas.sqlite`,
+the `docgen_data` volume). All users share the one file; the `owner` column (the Keycloak `sub`) is
+part of the primary key and every query filters on it, so one user's schemas are never visible to
+another. A schema is a JSON Schema object; nested objects express the section hierarchy, and the
+top-level description carries the tone, register and mood.
 
 ## MCP tools
 
