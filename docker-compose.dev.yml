@@ -1,0 +1,13 @@
+# Dev overrides for docgen. Started by: ./start.sh dev docgen
+# Hot reload (tsx watch) with the source bind-mounted.
+services:
+  docgen:
+    build:
+      target: dev
+    volumes:
+      - ./:/app
+      - docgen_node_modules:/app/node_modules
+      - docgen_data:/app/data
+
+volumes:
+  docgen_node_modules:

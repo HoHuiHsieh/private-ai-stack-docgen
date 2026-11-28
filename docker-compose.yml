@@ -1,0 +1,34 @@
+# Prod services for docgen (structured document schema + generation MCP). Started by: ./start.sh prod docgen
+# Internal only (no ports). nginx's app vhost routes /api/mcp/docgen to this container.
+# The agent calls the local LLM from models.json and the docling/bookstack MCP servers on the backend network.
+name: private-ai-stack-docgen
+
+services:
+  docgen:
+    build:
+      context: .
+      target: runner
+    env_file:
+      - ../../.env                 # shared hostnames and CA bundle (root stack)
+      - ./env/.env.docgen          # service settings
+    volumes:
+      - ../../models.json:/app/config/models.json:ro   # tiered model config, read at startup
+      - ../../certs:/certs:ro      # stack CA, for HTTPS calls to the MCP servers
+      - docgen_data:/app/data      # sqlite schema cache (per user)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # reach the local LLM running on the host
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    networks: [backend]
+
+networks:
+  backend:
+    external: true
+    name: private-ai-stack_backend   # root stack network; start the root stack first
+
+volumes:
+  docgen_data:
